@@ -18,6 +18,11 @@ jobs:
       # re-resolve here would un-validate exactly what CI exists to hold.
       - name: Build
         run: cargo build --release --locked
+      # Unit tests: the pinned topic ids (the other half of that contract)
+      # and the log wording the deploy script greps. --release reuses the
+      # dependencies the build above just compiled.
+      - name: Test
+        run: cargo test --release --locked
       - name: Self-test
         run: |
           bin=target/release/mstream-discovery-seed
@@ -35,5 +40,8 @@ jobs:
           sleep 12
           kill -0 "$pid" || { echo "::error::seed exited with stdin closed"; cat run.log; exit 1; }
           grep -q '^ticket: endpoint' run.log || { echo "::error::seed printed no ticket"; cat run.log; exit 1; }
+          # The first heartbeat is printed once BOTH topics are joined
+          # (catalog and plays), so its presence is the proof of that.
+          grep -q 'neighbors=0 plays=0' run.log || { echo "::error::no heartbeat with both topic counts"; cat run.log; exit 1; }
           kill "$pid"
           echo "self-test passed"
