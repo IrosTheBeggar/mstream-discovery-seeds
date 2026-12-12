@@ -50,13 +50,14 @@
 //     turning the seed LOOKS alive — QUIC links up, "neighbors=N" steady —
 //     while it answers no joins at all. The 2026-10-22 outage froze both
 //     community seeds exactly like that for ~20 h (the 0.101.0 blocking
-//     send, see Cargo.toml). Now a dead subscriber is re-created, and an
-//     actor probe (a fresh subscribe must yield the NeighborUp replay
-//     within 20 s; two misses in a row) exits with code 3 so the container
-//     restart policy (deploy/run-seed.sh: --restart unless-stopped) brings
-//     a fresh process. A seed with ZERO neighbors is the re-join loop's
-//     business, not the probe's. One actor serves both topics, so the one
-//     probe, on the catalog topic, covers the plays topic too.
+//     send, see Cargo.toml). Now a dead or lagged subscriber is
+//     re-created, and an actor probe (a fresh subscribe must yield the
+//     NeighborUp replay within 20 s; two misses in a row) exits with code 3
+//     so the container restart policy (deploy/run-seed.sh: --restart
+//     unless-stopped) brings a fresh process. A seed with ZERO neighbors
+//     is the re-join loop's business, not the probe's. One actor serves
+//     both topics, so the one probe, on the catalog topic, covers the plays
+//     topic too.
 //   - LOG LINES: the catalog topic keeps its lines from before v1.6.0
 //     ("neighbor up: <id>", "neighbors=N"), because deploy/run-seed.sh and
 //     the runbook read them to judge the catalog mesh. The plays topic
@@ -342,12 +343,14 @@ async fn rejoin_loop(sender: GossipSender, bootstrap: Vec<EndpointId>, neighbors
     }
 }
 
-// Drain the subscriber, and outlive it: the gossip API CLOSES a lagged
-// subscriber and never revives a closed stream, while the topic itself
-// stays joined through the GossipSender its Membership holds. So when the
-// stream dies, subscribe again — the actor replays NeighborUp for every
-// current neighbor into the fresh receiver, which also rebuilds the live
-// set from scratch.
+// Drain the subscriber, and outlive it: the gossip API never revives a
+// stream that errored or closed, while the topic itself stays joined
+// through the GossipSender its Membership holds. So when the stream dies,
+// subscribe again. A subscriber that LAGGED gets the same treatment: the
+// API keeps it open, but the events it missed can include NeighborUp and
+// NeighborDown, so its live set can be wrong from then on. Either way the
+// actor replays NeighborUp for every current neighbor into the fresh
+// receiver, which rebuilds the live set from scratch.
 async fn subscriber_loop(gossip: Gossip, info: TopicInfo, mut receiver: GossipReceiver, neighbors: Neighbors) {
     let topic = info.topic;
     loop {
@@ -361,9 +364,10 @@ async fn subscriber_loop(gossip: Gossip, info: TopicInfo, mut receiver: GossipRe
                     neighbors.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     eprintln!("[seed] {} down: {id}", info.peer);
                 }
-                // Don't wait for the close that follows — the stream is dead
-                // either way.
-                Some(Ok(Event::Lagged)) => break "lagged — the actor closed the subscriber".to_string(),
+                // The stream stays open after a Lagged, but the events it
+                // dropped can include an up or a down: start over on a fresh
+                // subscriber, whose replay is exact.
+                Some(Ok(Event::Lagged)) => break "lagged — the neighbor set may be wrong".to_string(),
                 Some(Ok(_)) => {} // broadcast content (or a newer event kind) — not ours to read
                 Some(Err(e)) => break format!("stream error: {e}"),
                 None => break "stream closed".to_string(),
