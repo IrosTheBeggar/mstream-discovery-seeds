@@ -14,10 +14,18 @@
 // mStream's p2p-sidecar) and it cannot observe similarity queries (those
 // never leave each user's machine).
 //
+// TWO TOPICS (v1.6.0+): the catalog topic, which every discovery server is
+// on, and the plays topic, where servers that turned the feature on publish
+// what is playing — one message per play, signed by the server that sent
+// it. The plays topic is a swarm of its own: only those servers are in it,
+// so each needs a member to join through, and the seeds are the members
+// every install already knows. A seed relays the messages like any member.
+// It never reads one and keeps none, and it cannot forge one either.
+//
 // ── Cross-repo contract with mStream (p2p-sidecar/src/main.rs) ───────────
-// CATALOG_TOPIC below and the iroh/iroh-gossip version pins in Cargo.toml
-// must stay aligned with the mStream repo, or seeds go quietly deaf
-// (symptom: neighbors=0 forever in the heartbeat log).
+// CATALOG_TOPIC and PLAYS_TOPIC below and the iroh/iroh-gossip version pins
+// in Cargo.toml must stay aligned with the p2p-sidecar, or seeds go quietly
+// deaf (symptom: neighbors=0, or plays=0, forever in the heartbeat log).
 //
 // OPERATIONS:
 //   mstream-discovery-seed --data-dir /var/lib/mstream-seed
@@ -47,7 +55,13 @@
 //     within 20 s; two misses in a row) exits with code 3 so the container
 //     restart policy (deploy/run-seed.sh: --restart unless-stopped) brings
 //     a fresh process. A seed with ZERO neighbors is the re-join loop's
-//     business, not the probe's.
+//     business, not the probe's. One actor serves both topics, so the one
+//     probe, on the catalog topic, covers the plays topic too.
+//   - LOG LINES: the catalog topic keeps its lines from before v1.6.0
+//     ("neighbor up: <id>", "neighbors=N"), because deploy/run-seed.sh and
+//     the runbook read them to judge the catalog mesh. The plays topic
+//     says "plays peer up: <id>" and adds "plays=N" to the heartbeat, so
+//     neither line can be taken for the other.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -64,7 +78,7 @@ use iroh::{
     Endpoint, EndpointId, SecretKey,
 };
 use iroh_gossip::{
-    api::{Event, GossipReceiver},
+    api::{Event, GossipReceiver, GossipSender},
     net::Gossip,
     proto::TopicId,
 };
@@ -74,7 +88,13 @@ use tokio_stream::StreamExt;
 // blake3("mstream/discovery/catalog/v1") — byte-identical to the sidecar's
 // iroh_blobs::Hash::new(CATALOG_TOPIC) derivation.
 const CATALOG_TOPIC: &[u8] = b"mstream/discovery/catalog/v1";
+// The plays topic (v1.6.0+, see TWO TOPICS in the header) — the sidecar's
+// PLAYS_TOPIC, derived the same way.
+const PLAYS_TOPIC: &[u8] = b"mstream/discovery/plays/v1";
 const HEARTBEAT: Duration = Duration::from_secs(60);
+// While a topic has no peer at all, its bootstrap peers are dialed again on
+// this clock (see rejoin_loop).
+const REJOIN_INTERVAL: Duration = Duration::from_secs(30);
 // Gossip liveness (see LIVENESS in the header). Same numbers as the sidecar.
 const ACTOR_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const ACTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -87,6 +107,37 @@ type Neighbors = Arc<std::sync::Mutex<HashSet<EndpointId>>>;
 
 fn neighbor_count(neighbors: &Neighbors) -> usize {
     neighbors.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+// One gossip topic this seed sits on, and the words its log lines use (see
+// LOG LINES in the header for why the two topics must not share them).
+#[derive(Clone, Copy)]
+struct TopicInfo {
+    topic: TopicId,
+    // "catalog" | "plays" — names the topic in the rarer messages.
+    name: &'static str,
+    // "neighbor" | "plays peer" — "<peer> up: <id>", "no <peer>s — re-dialing".
+    peer: &'static str,
+}
+
+fn catalog_topic() -> TopicInfo {
+    TopicInfo { topic: topic_id(CATALOG_TOPIC), name: "catalog", peer: "neighbor" }
+}
+
+fn plays_topic() -> TopicInfo {
+    TopicInfo { topic: topic_id(PLAYS_TOPIC), name: "plays", peer: "plays peer" }
+}
+
+fn topic_id(name: &[u8]) -> TopicId {
+    TopicId::from_bytes(*blake3::hash(name).as_bytes())
+}
+
+// A joined topic. The sender is never used after the join: it is held for
+// the life of the process, so the topic stays joined while a dead
+// subscriber is being re-created.
+struct Membership {
+    neighbors: Neighbors,
+    _sender: GossipSender,
 }
 
 fn main() -> Result<()> {
@@ -188,63 +239,15 @@ async fn run(data_dir: PathBuf, bootstrap: Vec<String>, port: u16) -> Result<()>
     }
     ids.retain(|id| *id != endpoint.id());
 
-    let topic = TopicId::from_bytes(*blake3::hash(CATALOG_TOPIC).as_bytes());
-    // Non-blocking subscribe: the first seed in an empty network must come
-    // up alone and simply wait to be everyone else's first contact.
-    let handle = gossip.subscribe(topic, ids.clone()).await
-        .map_err(|e| anyhow!("gossip subscribe failed: {e}"))?;
-    let (sender, receiver) = handle.split();
-
-    // Live mesh membership, tracked from the subscriber's NeighborUp/Down
-    // events and rebuilt from the actor's replay whenever the subscriber is
-    // re-created. Broadcast content is drained and ignored — the relay work
-    // itself happens inside the gossip actor regardless, but the stream
-    // must be consumed so it never backs up.
-    let neighbors: Neighbors = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    tokio::spawn(subscriber_loop(gossip.clone(), topic, receiver, neighbors.clone()));
-    tokio::spawn(actor_probe_loop(gossip.clone(), topic, neighbors.clone()));
-
-    // Bootstrap re-join: the subscribe above fires its join dials exactly
-    // once, and a dial that loses the boot race (the endpoint's network
-    // path not ready yet) was never retried — the seed then waited
-    // passively forever (issue #2; bit the v1.0.0 fleet rollout, where a
-    // restarted seed sat at neighbors=0 until a manual restart gave it a
-    // second attempt). While this seed KNOWS bootstrap peers and has NO
-    // mesh at all, re-issue the join on a slow clock. join_peers is
-    // idempotent (mStream's sidecar leans on that for its own re-joins),
-    // it goes quiet the moment any neighbor exists, and checking
-    // `neighbors == 0` rather than "until first success" also heals any
-    // FUTURE total isolation — a sibling restarting on a calm mesh, not
-    // just our own boot. First check at +30s so a healthy boot dial never
-    // produces a redundant re-join or a noise line.
-    if !ids.is_empty() {
-        let n = neighbors.clone();
-        let sender = sender.clone();
-        let retry_ids = ids.clone();
-        tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + Duration::from_secs(30);
-            let mut tick = tokio::time::interval_at(start, Duration::from_secs(30));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if neighbor_count(&n) > 0 {
-                    continue;
-                }
-                eprintln!("[seed] no neighbors — re-dialing {} bootstrap peer(s)", retry_ids.len());
-                // Bounded: the sender's command channel is finite, so a
-                // wedged actor would otherwise park this loop forever and
-                // hide the wedge (the actor probe is what acts on it).
-                match tokio::time::timeout(COMMAND_TIMEOUT, sender.join_peers(retry_ids.clone())).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => eprintln!("[seed] bootstrap re-join failed: {e}"),
-                    Err(_) => eprintln!(
-                        "[seed] bootstrap re-join timed out after {}s — the gossip actor is not accepting commands",
-                        COMMAND_TIMEOUT.as_secs()
-                    ),
-                }
-            }
-        });
-    }
+    // Both topics join through the same bootstrap peers: a sibling seed is
+    // on both. One that predates the plays topic leaves that join
+    // unanswered, which costs a re-dial line every 30 s until it is
+    // upgraded and nothing else.
+    let catalog = join_topic(&gossip, catalog_topic(), &ids).await?;
+    let plays = join_topic(&gossip, plays_topic(), &ids).await?;
+    // One actor serves every topic, so one probe is enough. It runs on the
+    // catalog topic: that is the one with neighbors on any live network.
+    tokio::spawn(actor_probe_loop(gossip.clone(), catalog_topic().topic, catalog.neighbors.clone()));
 
     // Heartbeat for ops (grep the journal for "neighbors="); run until
     // SIGTERM / SIGINT. Deliberately NO stdin interaction of any kind.
@@ -253,7 +256,7 @@ async fn run(data_dir: PathBuf, bootstrap: Vec<String>, port: u16) -> Result<()>
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                eprintln!("[seed] neighbors={}", neighbor_count(&neighbors));
+                eprintln!("{}", heartbeat_line(neighbor_count(&catalog.neighbors), neighbor_count(&plays.neighbors)));
             }
             _ = shutdown_signal() => break,
         }
@@ -274,23 +277,89 @@ fn shutting_down() -> bool {
     SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// The ops heartbeat. "neighbors=N" is the catalog mesh and keeps its place
+// at the front of the line; the plays topic gets its own word, so a pattern
+// such as `neighbors=[1-9]` can only ever match the catalog count.
+fn heartbeat_line(catalog: usize, plays: usize) -> String {
+    format!("[seed] neighbors={catalog} plays={plays}")
+}
+
+// Join one topic and keep the membership alive.
+async fn join_topic(gossip: &Gossip, info: TopicInfo, bootstrap: &[EndpointId]) -> Result<Membership> {
+    // Non-blocking subscribe: the first seed in an empty network must come
+    // up alone and simply wait to be everyone else's first contact.
+    let handle = gossip.subscribe(info.topic, bootstrap.to_vec()).await
+        .map_err(|e| anyhow!("gossip subscribe failed ({} topic): {e}", info.name))?;
+    let (sender, receiver) = handle.split();
+
+    // Live mesh membership, tracked from the subscriber's NeighborUp/Down
+    // events and rebuilt from the actor's replay whenever the subscriber is
+    // re-created. Broadcast content is drained and ignored — the relay work
+    // itself happens inside the gossip actor regardless, but the stream
+    // must be consumed so it never backs up.
+    let neighbors: Neighbors = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    tokio::spawn(subscriber_loop(gossip.clone(), info, receiver, neighbors.clone()));
+    if !bootstrap.is_empty() {
+        tokio::spawn(rejoin_loop(sender.clone(), bootstrap.to_vec(), neighbors.clone(), info));
+    }
+    Ok(Membership { neighbors, _sender: sender })
+}
+
+// Bootstrap re-join: the subscribe fires its join dials exactly once, and a
+// dial that loses the boot race (the endpoint's network path not ready yet)
+// was never retried — the seed then waited passively forever (issue #2; bit
+// the v1.0.0 fleet rollout, where a restarted seed sat at neighbors=0 until
+// a manual restart gave it a second attempt). While this seed KNOWS
+// bootstrap peers and has NO mesh at all on the topic, re-issue the join on
+// a slow clock. join_peers is idempotent (mStream's sidecar leans on that
+// for its own re-joins), it goes quiet the moment any neighbor exists, and
+// checking `neighbors == 0` rather than "until first success" also heals
+// any FUTURE total isolation — a sibling restarting on a calm mesh, not
+// just our own boot. First check at +30s so a healthy boot dial never
+// produces a redundant re-join or a noise line.
+async fn rejoin_loop(sender: GossipSender, bootstrap: Vec<EndpointId>, neighbors: Neighbors, info: TopicInfo) {
+    let start = tokio::time::Instant::now() + REJOIN_INTERVAL;
+    let mut tick = tokio::time::interval_at(start, REJOIN_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if neighbor_count(&neighbors) > 0 {
+            continue;
+        }
+        eprintln!("[seed] no {}s — re-dialing {} bootstrap peer(s)", info.peer, bootstrap.len());
+        // Bounded: the sender's command channel is finite, so a wedged
+        // actor would otherwise park this loop forever and hide the wedge
+        // (the actor probe is what acts on it).
+        match tokio::time::timeout(COMMAND_TIMEOUT, sender.join_peers(bootstrap.clone())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[seed] bootstrap re-join failed ({} topic): {e}", info.name),
+            Err(_) => eprintln!(
+                "[seed] bootstrap re-join timed out after {}s ({} topic) — the gossip actor is not accepting commands",
+                COMMAND_TIMEOUT.as_secs(),
+                info.name
+            ),
+        }
+    }
+}
+
 // Drain the subscriber, and outlive it: the gossip API CLOSES a lagged
 // subscriber and never revives a closed stream, while the topic itself
-// stays joined through the GossipSender the re-join loop holds. So when the
+// stays joined through the GossipSender its Membership holds. So when the
 // stream dies, subscribe again — the actor replays NeighborUp for every
 // current neighbor into the fresh receiver, which also rebuilds the live
 // set from scratch.
-async fn subscriber_loop(gossip: Gossip, topic: TopicId, mut receiver: GossipReceiver, neighbors: Neighbors) {
+async fn subscriber_loop(gossip: Gossip, info: TopicInfo, mut receiver: GossipReceiver, neighbors: Neighbors) {
+    let topic = info.topic;
     loop {
         let why = loop {
             match receiver.next().await {
                 Some(Ok(Event::NeighborUp(id))) => {
                     neighbors.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
-                    eprintln!("[seed] neighbor up: {id}");
+                    eprintln!("[seed] {} up: {id}", info.peer);
                 }
                 Some(Ok(Event::NeighborDown(id))) => {
                     neighbors.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                    eprintln!("[seed] neighbor down: {id}");
+                    eprintln!("[seed] {} down: {id}", info.peer);
                 }
                 // Don't wait for the close that follows — the stream is dead
                 // either way.
@@ -301,20 +370,26 @@ async fn subscriber_loop(gossip: Gossip, topic: TopicId, mut receiver: GossipRec
             }
         };
         if shutting_down() { return; }
-        eprintln!("[seed] gossip subscriber ended ({why}) — re-subscribing");
+        eprintln!("[seed] {} subscriber ended ({why}) — re-subscribing", info.name);
         neighbors.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut attempt = 0u32;
         receiver = loop {
             attempt += 1;
             match tokio::time::timeout(ACTOR_PROBE_TIMEOUT, gossip.subscribe(topic, Vec::new())).await {
                 Ok(Ok(handle)) => break handle.split().1,
-                Ok(Err(e)) => eprintln!("[seed] re-subscribe failed (attempt {attempt}): {e}"),
-                Err(_) => eprintln!("[seed] re-subscribe timed out (attempt {attempt}) — gossip actor unresponsive"),
+                Ok(Err(e)) => eprintln!("[seed] re-subscribe failed ({} topic, attempt {attempt}): {e}", info.name),
+                Err(_) => eprintln!(
+                    "[seed] re-subscribe timed out ({} topic, attempt {attempt}) — gossip actor unresponsive",
+                    info.name
+                ),
             }
             if attempt >= RESUBSCRIBE_MAX_ATTEMPTS {
+                // An actor that will not take a subscribe is dead for every
+                // topic, so this is fatal whichever topic found it.
                 eprintln!(
-                    "[seed] FATAL: could not re-subscribe to the catalog topic after {attempt} attempts — \
-                     exiting with code {EXIT_GOSSIP_DEAD} for the restart policy"
+                    "[seed] FATAL: could not re-subscribe to the {} topic after {attempt} attempts — \
+                     exiting with code {EXIT_GOSSIP_DEAD} for the restart policy",
+                    info.name
                 );
                 std::process::exit(EXIT_GOSSIP_DEAD);
             }
@@ -401,7 +476,40 @@ fn load_or_create_identity(data_dir: &Path) -> Result<SecretKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_port;
+    use super::{catalog_topic, heartbeat_line, parse_port, plays_topic};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // The topic ids ARE the cross-repo contract: mStream's p2p-sidecar pins
+    // the same two values in its own tests. A typo in either topic string
+    // would otherwise only show as a seed that never gets a neighbor.
+    #[test]
+    fn topic_ids_match_the_sidecar() {
+        assert_eq!(
+            hex(catalog_topic().topic.as_bytes()),
+            "87ed76d96156c39eed0dcac9dfd1891735ac56864e79d807a24fd85f46cc76ac"
+        );
+        assert_eq!(
+            hex(plays_topic().topic.as_bytes()),
+            "ea015023f6191cd88d6692a2717152b75a65d8f049f10d25763c71bc83b159af"
+        );
+    }
+
+    // deploy/run-seed.sh waits for "neighbor up" and the runbook reads
+    // "neighbors=N": both must keep meaning the catalog mesh alone.
+    #[test]
+    fn plays_log_lines_cannot_pass_for_catalog_ones() {
+        assert_eq!(catalog_topic().peer, "neighbor");
+        assert_eq!(heartbeat_line(5, 2), "[seed] neighbors=5 plays=2");
+        let plays_up = format!("[seed] {} up: abc", plays_topic().peer);
+        assert!(!plays_up.contains("neighbor"), "{plays_up}");
+        // A lonely catalog with a busy plays topic must still read as lonely.
+        let line = heartbeat_line(0, 7);
+        assert!(line.contains("neighbors=0"));
+        assert_eq!(line.matches("neighbors=").count(), 1, "{line}");
+    }
 
     #[test]
     fn port_parses_the_fleet_port_and_rejects_junk() {

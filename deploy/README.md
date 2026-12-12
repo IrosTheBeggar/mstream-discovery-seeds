@@ -67,7 +67,7 @@ One seed at a time — the others keep the network's front door open.
 
 ```sh
 # on the seed host
-./run-seed.sh v1.5.0 --port 11204 --bootstrap <sibling-ticket>
+./run-seed.sh v1.6.0 --port 11204 --bootstrap <sibling-ticket>
 ```
 
 The script pulls the pinned tag, backs up `identity.key` (copy that backup
@@ -85,6 +85,15 @@ check, in this order:
    "Adding a new seed" below. Until that lands, the old ticket still works
    through the relays.
 
+**Going to v1.6.0 (the plays topic).** Nothing changes in the command, the
+identity or the ticket, so the seed list stays as it is. The first seed you
+upgrade has no sibling on the plays topic yet: its heartbeat reads
+`neighbors=N plays=0` and it logs `no plays peers — re-dialing` every 30 s.
+That is expected, and an older sibling just leaves those dials unanswered.
+Once a second seed is on v1.6.0 the two find each other (`plays peer up:`,
+`plays=1`) and the line stops. Servers on the plays topic then show up in
+`plays=N` as they join.
+
 The previous image stays on disk. Rollback = re-run `run-seed.sh` with the
 previous tag.
 
@@ -100,7 +109,7 @@ previous tag.
    ```sh
    curl -fsSLO https://raw.githubusercontent.com/IrosTheBeggar/mstream-discovery-seeds/master/deploy/run-seed.sh
    chmod +x run-seed.sh
-   ./run-seed.sh v1.5.0 --port 11204 --bootstrap <seed-au-1 ticket> --bootstrap <seed-eu-1 ticket>
+   ./run-seed.sh v1.6.0 --port 11204 --bootstrap <seed-au-1 ticket> --bootstrap <seed-eu-1 ticket>
    ```
 
 3. **Back up** the new `identity.key` off the box (the script printed where
@@ -126,11 +135,19 @@ the top-level README).
 ## Health checks
 
 ```sh
-docker logs --tail 5 mstream-seed          # neighbors=N heartbeat (1/min)
+docker logs --tail 5 mstream-seed          # neighbors=N plays=N heartbeat (1/min)
 docker logs mstream-seed 2>&1 | grep -E 'neighbor (up|down)' | tail    # churn
+docker logs mstream-seed 2>&1 | grep -E 'plays peer (up|down)' | tail  # the same for the plays topic (v1.6.0+)
 ps -o rss= -C mstream-discovery-seed       # 15–75 MB seen on v1.4.0 (fresh → day 5); the 200 MB cap is the line
 journalctl -k | grep -ci 'Out of memory'   # should stop growing at the cap
 ```
+
+`neighbors=N` is the catalog mesh, as it always was, and `neighbor up/down`
+lines are the catalog's alone. The plays topic (v1.6.0+) reports as
+`plays=N` and `plays peer up/down`, worded differently on purpose so that
+no check written for the catalog can be satisfied by the other topic. One
+thing did change for the catalog's line: `neighbors=N` is no longer the end
+of it, so a pattern anchored there (`neighbors=[0-9]+$`) stops matching.
 
 `neighbors=0` forever on an established network means unreachable or
 version-drifted (see the cross-repo contract in the top-level README) — or,

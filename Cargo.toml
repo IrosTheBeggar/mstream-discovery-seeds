@@ -1,8 +1,11 @@
 [package]
 name = "mstream-discovery-seed"
-# MAJOR.MINOR mirrors the pinned iroh line, PATCH is this seed's own — the
-# same convention as mstream-p2p-sidecar, adopted at v1.0.0 (iroh 1.0.x).
-version = "1.5.0"
+# Up to v1.4.x MAJOR.MINOR mirrored the pinned iroh line (the convention of
+# mstream-p2p-sidecar, adopted at v1.0.0). v1.5.0 left it: the fixed port
+# was a feature release on an unchanged iroh 1.4.1, and so is v1.6.0 (the
+# plays topic). MINOR is now the seed's own feature counter; the iroh line
+# is whatever the pin below says.
+version = "1.6.0"
 edition = "2021"
 description = "Community bootstrap node for the mStream music-discovery network"
 license = "GPL-3.0"
@@ -15,9 +18,10 @@ path = "src/main.rs"
 # ── Cross-repo contract with mStream ─────────────────────────────────────────
 # These pins MUST stay aligned with the p2p-sidecar's Cargo.toml (repo
 # IrosTheBeggar/mstream-p2p-sidecar — same exact iroh + iroh-gossip
-# versions) and the catalog topic string in src/main.rs must match its
-# src/main.rs — drift makes seeds go quietly deaf. iroh-gossip is pre-1.0
-# with real wire churn; bump both repos together, deliberately.
+# versions) and the two topic strings in src/main.rs (catalog and plays)
+# must match its src/main.rs — drift makes seeds go quietly deaf.
+# iroh-gossip is pre-1.0 with real wire churn; bump both repos together,
+# deliberately.
 #
 # noq-udp history: iroh 1.0.3 pulled the noq 1.1.x line, and noq-udp 1.1.0
 # aborted on the FIRST received datagram under musl (align-4 cmsghdr vs
@@ -40,7 +44,18 @@ iroh = "=1.4.1"
 # Wire ALPN (/iroh-gossip/1) and message formats are unchanged since
 # 0.101.0, so mixed fleets interoperate. Retire the fork and re-pin
 # crates.io the moment a release contains #185 — exact tag, never a branch.
-iroh-gossip = { git = "https://github.com/IrosTheBeggar/iroh-gossip", tag = "v0.101.0-wedgefix.1" }
+#
+# That moment has come and this pin has NOT followed yet: crates.io 0.102.0
+# contains #185, and the sidecar re-pinned to it in its v1.4.1 (2026-11-06),
+# so "the same tag the p2p-sidecar pins" above stopped being true then. The
+# two lines interoperate (the fleet has run that way since). One difference
+# shows on the plays topic (v1.6.0), the first topic a server can LEAVE
+# while it keeps running: asked to be a neighbor again, such a server
+# answers "left". 0.102 forgets a peer that says so. This fork keeps it in
+# the passive view and asks again on every maintenance pass, until the
+# server's process exits — a few wasted messages per departed server and
+# nothing worse, and it goes away with the fork.
+iroh-gossip ={ git = "https://github.com/IrosTheBeggar/iroh-gossip", tag = "v0.101.0-wedgefix.1" }
 iroh-tickets = "=1.0.0"
 # Topic derivation only (blake3 of the topic string — identical bytes to the
 # sidecar's iroh_blobs::Hash::new, without dragging in all of iroh-blobs).
