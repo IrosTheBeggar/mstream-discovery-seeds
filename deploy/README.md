@@ -67,7 +67,7 @@ One seed at a time — the others keep the network's front door open.
 
 ```sh
 # on the seed host
-./run-seed.sh v1.6.1 --port 11204 --bootstrap <sibling-ticket>
+./run-seed.sh v1.6.2 --port 11204 --bootstrap <sibling-ticket>
 ```
 
 The script pulls the pinned tag, backs up `identity.key` (copy that backup
@@ -116,7 +116,7 @@ previous tag.
    ```sh
    curl -fsSLO https://raw.githubusercontent.com/IrosTheBeggar/mstream-discovery-seeds/master/deploy/run-seed.sh
    chmod +x run-seed.sh
-   ./run-seed.sh v1.6.1 --port 11204 --bootstrap <seed-au-1 ticket> --bootstrap <seed-eu-1 ticket>
+   ./run-seed.sh v1.6.2 --port 11204 --bootstrap <seed-au-1 ticket> --bootstrap <seed-eu-1 ticket>
    ```
 
 3. **Back up** the new `identity.key` off the box (the script printed where

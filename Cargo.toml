@@ -5,7 +5,7 @@ name = "mstream-discovery-seed"
 # was a feature release on an unchanged iroh 1.4.1, and so is v1.6.0 (the
 # plays topic). MINOR is now the seed's own feature counter; the iroh line
 # is whatever the pin below says.
-version = "1.6.1"
+version = "1.6.2"
 edition = "2021"
 description = "Community bootstrap node for the mStream music-discovery network"
 license = "GPL-3.0"

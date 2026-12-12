@@ -3,8 +3,8 @@
 # script behind the reference fleet. Idempotent: safe to re-run, safe for
 # first install and for upgrades alike.
 #
-#   ./run-seed.sh v1.6.1 --port 11204
-#   ./run-seed.sh v1.6.1 --port 11204 --bootstrap <other-seed-ticket> [--bootstrap <…>]
+#   ./run-seed.sh v1.6.2 --port 11204
+#   ./run-seed.sh v1.6.2 --port 11204 --bootstrap <other-seed-ticket> [--bootstrap <…>]
 #
 # What it does, in order:
 #   1. pulls the PINNED image tag (never :latest — an upgrade should be a
