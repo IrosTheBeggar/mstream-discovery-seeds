@@ -67,7 +67,7 @@ One seed at a time — the others keep the network's front door open.
 
 ```sh
 # on the seed host
-./run-seed.sh v1.6.0 --port 11204 --bootstrap <sibling-ticket>
+./run-seed.sh v1.6.1 --port 11204 --bootstrap <sibling-ticket>
 ```
 
 The script pulls the pinned tag, backs up `identity.key` (copy that backup
@@ -94,6 +94,13 @@ Once a second seed is on v1.6.0 the two find each other (`plays peer up:`,
 `plays=1`) and the line stops. Servers on the plays topic then show up in
 `plays=N` as they join.
 
+**Going to v1.6.1 (gossip off the fork).** Nothing changes in the command,
+the identity or the ticket. v1.6.1 takes iroh-gossip 0.102.0 from
+crates.io, as the p2p-sidecar has since its v1.4.1, instead of the mStream
+fork that v1.4.0–v1.6.0 pinned. The wire is the same, so a v1.6.1 seed
+meshes with a sibling that is still on an older version: upgrade one seed
+at a time as usual.
+
 The previous image stays on disk. Rollback = re-run `run-seed.sh` with the
 previous tag.
 
@@ -109,7 +116,7 @@ previous tag.
    ```sh
    curl -fsSLO https://raw.githubusercontent.com/IrosTheBeggar/mstream-discovery-seeds/master/deploy/run-seed.sh
    chmod +x run-seed.sh
-   ./run-seed.sh v1.6.0 --port 11204 --bootstrap <seed-au-1 ticket> --bootstrap <seed-eu-1 ticket>
+   ./run-seed.sh v1.6.1 --port 11204 --bootstrap <seed-au-1 ticket> --bootstrap <seed-eu-1 ticket>
    ```
 
 3. **Back up** the new `identity.key` off the box (the script printed where

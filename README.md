@@ -20,7 +20,7 @@ up `identity.key` on upgrades, applies the fleet-standard memory cap, wires
 actually came up meshed:
 
 ```sh
-./deploy/run-seed.sh v1.6.0 --port 11204 --bootstrap <an-existing-seed-ticket>
+./deploy/run-seed.sh v1.6.1 --port 11204 --bootstrap <an-existing-seed-ticket>
 docker logs mstream-seed        # shows endpoint-id + ticket on boot
 ```
 

@@ -5,7 +5,7 @@ name = "mstream-discovery-seed"
 # was a feature release on an unchanged iroh 1.4.1, and so is v1.6.0 (the
 # plays topic). MINOR is now the seed's own feature counter; the iroh line
 # is whatever the pin below says.
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "Community bootstrap node for the mStream music-discovery network"
 license = "GPL-3.0"
@@ -30,32 +30,37 @@ path = "src/main.rs"
 # ships with that option disabled (noq#778, the real fix, is unmerged), so
 # no extra pin is needed; the sidecar's musl real-run smoke is the backstop.
 iroh = "=1.4.1"
-# iroh-gossip comes from the mStream FORK, not crates.io — the same tag the
-# p2p-sidecar pins. v0.101.0-wedgefix.1 = upstream `main` at cf859543
-# (2026-10-22: #161 peer lifecycle, #178 idle-connection close, #186
-# actor-stall fixes, #189/#195 mixed-version safety, #191/#192 rejoin) plus
-# upstream PR #185 (approved, unmerged at pin time — the byte-bounded
-# per-peer send queue). The 0.101.0 release blocks the WHOLE gossip actor on
-# a neighbor that stops reading (64-slot per-peer queue, no write timeout),
-# and a blocked node stops reading too, so it spreads: on 2026-10-22 it
+# iroh-gossip: 0.102.0 is the first crates.io release that contains upstream
+# PR #185 (merged 2026-10-28 as dee7a261), so v1.6.1 is back on crates.io,
+# on the pin the p2p-sidecar has had since its v1.4.1 (2026-11-06).
+# The history, because the next slow-peer bug will look the same: the
+# 0.101.0 release blocks the WHOLE gossip actor on the per-peer send queue
+# (`active_send_tx.send(msg).await`, 64 slots, no write timeout) when a
+# neighbor stops reading, which freezes every topic on the node, and a
+# frozen node stops reading too, so the freeze spreads. On 2026-10-22 it
 # froze both community seeds (steady "neighbors=N" heartbeats, no joins
-# answered for ~20 h) and the production sidecar. A seed is the
-# WORST-placed node for this — it exists to be everyone's first contact.
-# Wire ALPN (/iroh-gossip/1) and message formats are unchanged since
-# 0.101.0, so mixed fleets interoperate. Retire the fork and re-pin
-# crates.io the moment a release contains #185 — exact tag, never a branch.
-#
-# That moment has come and this pin has NOT followed yet: crates.io 0.102.0
-# contains #185, and the sidecar re-pinned to it in its v1.4.1 (2026-11-06),
-# so "the same tag the p2p-sidecar pins" above stopped being true then. The
-# two lines interoperate (the fleet has run that way since). One difference
-# shows on the plays topic (v1.6.0), the first topic a server can LEAVE
-# while it keeps running: asked to be a neighbor again, such a server
-# answers "left". 0.102 forgets a peer that says so. This fork keeps it in
-# the passive view and asks again on every maintenance pass, until the
-# server's process exits — a few wasted messages per departed server and
-# nothing worse, and it goes away with the fork.
-iroh-gossip ={ git = "https://github.com/IrosTheBeggar/iroh-gossip", tag = "v0.101.0-wedgefix.1" }
+# answered for ~20 h) and the production sidecar (upstream
+# n0-computer/iroh-gossip#47 and #185). A seed is the WORST-placed node for
+# this — it exists to be everyone's first contact. v1.4.0 therefore took
+# the crate from a tag on the mStream fork,
+# IrosTheBeggar/iroh-gossip@v0.101.0-wedgefix.1 (= PR #185's head d60b06ed:
+# upstream main at cf859543 plus the byte-bounded per-peer send queue — the
+# actor never waits on a peer, data that does not fit is dropped, a control
+# message that does not fit aborts the peer). 0.102.0 contains all of that
+# plus what landed after the tag: #196 active-view refill back-off, #206
+# keep a connection while streams are open, #207 grafted-peer stability,
+# #215 per-peer address cap, #217 retry a lost Join. It also stops asking a
+# peer that left the topic. The plays topic (v1.6.0) is the first topic a
+# server can LEAVE while it keeps running, and asked to be a neighbor again
+# such a server answers "left": 0.102 drops it from the passive view, while
+# the fork kept it there and asked again on every maintenance pass until
+# the server's process exited. Wire ALPN (/iroh-gossip/1), the proto message
+# enums and the postcard framing are byte-identical to the fork tag and to
+# 0.101.0 (diffed again for this re-pin), so this interoperates with every
+# deployed seed and sidecar; fork seeds and 0.102 sidecars ran side by side
+# from 2026-11-06 until this re-pin. If a fork is ever needed again: pin a
+# tag, never a branch.
+iroh-gossip = "=0.102.0"
 iroh-tickets = "=1.0.0"
 # Topic derivation only (blake3 of the topic string — identical bytes to the
 # sidecar's iroh_blobs::Hash::new, without dragging in all of iroh-blobs).
